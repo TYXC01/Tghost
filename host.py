@@ -1,4 +1,4 @@
-import os, re, json, time, random, asyncio, threading, urllib.request
+import os, re, json, time, random, asyncio, threading, urllib.request, urllib.error
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from telethon import TelegramClient
@@ -12,9 +12,10 @@ DEFAULT_CAP = int(os.environ.get("CAP", "51"))
 STAGGER_MAX = int(os.environ.get("STAGGER_MAX", "60"))
 RELOAD = int(os.environ.get("RELOAD_SECS", "120"))
 IDLE = int(os.environ.get("IDLE_SECS", "30"))
-GEM_KEY = os.environ.get("GEM_KEY", "")
+SPARE = os.environ.get("GEM_KEY", "").strip()
+POOL = [k for k in re.split(r"[,\s]+", os.environ.get("GEM_KEYS", "")) if k]
 GEM_BASE = os.environ.get("GEM_BASE", "https://generativelanguage.googleapis.com")
-GEM_URL = GEM_BASE + "/v1beta/models/gemini-flash-lite-latest:generateContent?key=" + GEM_KEY
+GEM_MODEL = os.environ.get("GEM_MODEL", "gemini-flash-lite-latest")
 NOTICE_PARTS = ["pausing until around 12:00am tomorrow", "?s=limit"]
 CUE = re.compile(r"let me|hold on|one sec|checking|searching|look(ing)? (it )?up|give me a (sec|min)|hang on|pulling", re.I)
 BANNED = ["great explanation", "thanks for that", "could you elaborate", "fascinating", "great question", "that makes sense", "i see"]
@@ -23,8 +24,10 @@ NEEDED = ("GEM_KEY", "GIST_ID", "GIST_TOKEN", "ENC_KEY")
 ACCOUNTS = {}
 STATUS = {}
 STATE_LOCK = threading.Lock()
-GEM_LOCK = threading.Lock()
-LAST_GEM = [0.0]
+KEYS_GUARD = threading.Lock()
+KEY_LOCKS = {}
+KEY_LAST = {}
+KEY_COOL = {}
 
 
 # ---------- time ----------
@@ -51,44 +54,87 @@ def now_str():
     return now().strftime("%A %I:%M %p")
 
 
-# ---------- Gemini (one call at a time, spaced out, shared by all accounts) ----------
-def gem(prompt, max_tokens=300, temp=1.0):
-    with GEM_LOCK:
-        wait = 3 - (time.time() - LAST_GEM[0])
+# ---------- Gemini (key pool: each account has its own key, the spare is the fallback) ----------
+def key_label(k):
+    return "pool %d" % (POOL.index(k) + 1) if k in POOL else "spare"
+
+
+def keys_for(name):
+    """Order to try: the account's own key (accounts.json field gem, 1 based), then the spare (GEM_KEY)."""
+    out = []
+    try:
+        i = int(ACCOUNTS.get(name, {}).get("gem", 0))
+    except Exception:
+        i = 0
+    if 1 <= i <= len(POOL):
+        out.append(POOL[i - 1])
+    if SPARE and SPARE not in out:
+        out.append(SPARE)
+    return out
+
+
+def call_key(k, body):
+    with KEYS_GUARD:
+        if k not in KEY_LOCKS:
+            KEY_LOCKS[k] = threading.Lock()
+            KEY_LAST[k] = 0.0
+        lock = KEY_LOCKS[k]
+    with lock:
+        wait = 3 - (time.time() - KEY_LAST[k])
         if wait > 0:
             time.sleep(wait)
         try:
-            body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
-                               "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temp}}).encode()
-            req = urllib.request.Request(GEM_URL, body, {"Content-Type": "application/json"})
-            r = json.load(urllib.request.urlopen(req, timeout=60))
+            url = GEM_BASE + "/v1beta/models/" + GEM_MODEL + ":generateContent?key=" + k
+            req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
+            return json.load(urllib.request.urlopen(req, timeout=60))
         finally:
-            LAST_GEM[0] = time.time()
-    return r["candidates"][0]["content"]["parts"][0]["text"].strip()
+            KEY_LAST[k] = time.time()
 
 
-def make_theme(persona, past):
+def gem(prompt, max_tokens=300, temp=1.0, name=None):
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}],
+                       "generationConfig": {"maxOutputTokens": max_tokens, "temperature": temp}}).encode()
+    last = None
+    for k in keys_for(name):
+        if KEY_COOL.get(k, 0) > time.time():
+            continue
+        try:
+            r = call_key(k, body)
+        except urllib.error.HTTPError as ex:
+            txt = ex.read().decode("utf8", "ignore")[:500]
+            if ex.code in (429, 401, 403) or (ex.code == 400 and "API key" in txt):
+                long_off = ex.code != 429 or "PerDay" in txt
+                KEY_COOL[k] = time.time() + (3600 if long_off else 90)
+                print(name, "gemini key", key_label(k), "refused (HTTP %d), resting it %d min" % (ex.code, 60 if long_off else 2), flush=True)
+                last = ex
+                continue
+            raise
+        return r["candidates"][0]["content"]["parts"][0]["text"].strip()
+    raise last or RuntimeError("no gemini key available for " + str(name))
+
+
+def make_theme(persona, past, name=None):
     p = (persona + "\n\nIt is now " + now_str() + " in Nigeria. Pick ONE fresh, specific situation for today's chat, "
          "something that just happened in MY OWN life today and fits who I am and this day of the week. "
          "It must fit this time of day and say roughly when it happened. "
          "It must NOT claim anything about what they said or did, because they will deny what they never did. "
          "Do not repeat or resemble these past ones: " + "; ".join(past) + "\nOutput only the situation in under 25 words.")
-    return gem(p, 150).strip('"').strip()
+    return gem(p, 150, name=name).strip('"').strip()
 
 
-def opening(persona, theme):
+def opening(persona, theme, name=None):
     p = (persona + "\n\nRight now it is " + now_str() + ". Today's situation: " + theme +
          "\nWrite the first text of the day to them, bringing this up naturally. "
          "At least 8 words, one to three sentences, casual, no emojis. Output only the message.")
     m = ""
     for _ in range(3):
-        m = gem(p, 150).strip('"').strip()
+        m = gem(p, 150, name=name).strip('"').strip()
         if len(m.split()) >= 8:
             break
     return m
 
 
-def next_message(persona, theme, history):
+def next_message(persona, theme, history, name=None):
     chat = "\n".join(("ME: " if w == "me" else "THEM: ") + t for w, t in history)
     prompt = (persona + "\n\nRight now it is " + now_str() + " in Nigeria. Today's situation, which is fixed fact, so never change when it happened or what happened: " + theme +
               "\n\nEverything said so far today:\n" + chat +
@@ -101,7 +147,7 @@ def next_message(persona, theme, history):
               "Never ask how they work or search, and never argue over who said what earlier. Output only the message text.")
     m = ""
     for _ in range(4):
-        m = gem(prompt).strip('"').strip()
+        m = gem(prompt, name=name).strip('"').strip()
         if len(m.split()) >= 8 and not any(b in m.lower() for b in BANNED):
             return m
     return m
@@ -217,7 +263,7 @@ async def run_day(client, name, st, day):
         if rec["sent"] == 0 and STAGGER_MAX > 0:
             await asyncio.sleep(random.randint(0, STAGGER_MAX))
         past = [v["theme"] for k, v in sorted(st["days"].items()) if v["theme"]]
-        rec["theme"] = await asyncio.to_thread(make_theme, persona, past[-30:])
+        rec["theme"] = await asyncio.to_thread(make_theme, persona, past[-30:], name)
         await asyncio.to_thread(save_state, name, st)
     theme = rec["theme"]
     print(name, day, "| theme:", theme, "| sent:", rec["sent"], flush=True)
@@ -242,9 +288,9 @@ async def run_day(client, name, st, day):
         await refresh_history(client, bot, rec)
         try:
             if rec["msgs"]:
-                msg = await asyncio.to_thread(next_message, persona, theme, rec["msgs"])
+                msg = await asyncio.to_thread(next_message, persona, theme, rec["msgs"], name)
             else:
-                msg = await asyncio.to_thread(opening, persona, theme)
+                msg = await asyncio.to_thread(opening, persona, theme, name)
             fails = 0
         except Exception as ex:
             fails += 1
@@ -444,6 +490,7 @@ async def main():
             await asyncio.sleep(20)
     ACCOUNTS.update(data["accounts"])
     print("host ready, server", SERVER, "| accounts:", ", ".join(sorted(ACCOUNTS)) or "none", flush=True)
+    print("gemini keys: pool", len(POOL), "| spare", "yes" if SPARE else "no", flush=True)
     asyncio.create_task(mem_log())
     await manager({})
 
