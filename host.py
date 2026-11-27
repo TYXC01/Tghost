@@ -12,16 +12,9 @@ DEFAULT_CAP = int(os.environ.get("CAP", "51"))
 STAGGER_MAX = int(os.environ.get("STAGGER_MAX", "60"))
 RELOAD = int(os.environ.get("RELOAD_SECS", "120"))
 IDLE = int(os.environ.get("IDLE_SECS", "30"))
-def parse_keys(value):
-    """Parse comma- or whitespace-separated API keys, preserving their order."""
-    return list(dict.fromkeys(k.strip() for k in re.split(r"[,\s]+", value or "") if k.strip()))
-
-
-POOL = parse_keys(os.environ.get("GEM_KEYS", ""))
-SPARES = parse_keys(os.environ.get("GEM_KEY", ""))
-# Keep the combined lists unique even when a key appears in both variables.
-SPARES = [k for k in SPARES if k not in POOL]
-ALL_KEYS = POOL + SPARES
+SPARE = os.environ.get("GEM_KEY", "").strip()
+EXTRA_SPARES = [k for k in re.split(r"[,\s]+", os.environ.get("GEM_SPARES", "")) if k]
+POOL = [k for k in re.split(r"[,\s]+", os.environ.get("GEM_KEYS", "")) if k]
 GEM_BASE = os.environ.get("GEM_BASE", "https://generativelanguage.googleapis.com")
 GEM_MODEL = os.environ.get("GEM_MODEL", "gemini-flash-lite-latest")
 NOTICE_PARTS = ["pausing until around 12:00am tomorrow", "?s=limit"]
@@ -62,17 +55,20 @@ def now_str():
     return now().strftime("%A %I:%M %p")
 
 
-# ---------- Gemini (account-assigned pool key, then spare keys) ----------
+# ---------- Gemini (key pool: each account has its own key, the spare is the fallback) ----------
 def key_label(k):
     if k in POOL:
         return "pool %d" % (POOL.index(k) + 1)
-    if k in SPARES:
-        return "spare %d" % (SPARES.index(k) + 1)
-    return "unknown key"
+    if k == SPARE:
+        return "spare"
+    try:
+        return "extra spare %d" % (EXTRA_SPARES.index(k) + 1)
+    except ValueError:
+        return "unknown key"
 
 
 def keys_for(name):
-    """Try the account's assigned GEM_KEYS entry, then every GEM_KEY spare in order."""
+    """Try the account's assigned pool key, then GEM_KEY, then GEM_SPARES in order."""
     out = []
     try:
         i = int(ACCOUNTS.get(name, {}).get("gem", 0))
@@ -80,7 +76,9 @@ def keys_for(name):
         i = 0
     if 1 <= i <= len(POOL):
         out.append(POOL[i - 1])
-    out.extend(k for k in SPARES if k not in out)
+    for k in [SPARE] + EXTRA_SPARES:
+        if k and k not in out:
+            out.append(k)
     return out
 
 
@@ -120,16 +118,13 @@ def gem(prompt, max_tokens=300, temp=1.0, name=None, with_meta=False):
                 last = ex
                 continue
             raise
-        print(name, "Gemini raw response:", json.dumps(r, ensure_ascii=False), flush=True)
         candidates = r.get("candidates") or []
         if not candidates:
             raise RuntimeError("Gemini returned no candidate for " + str(name))
         candidate = candidates[0]
         content = candidate.get("content") or {}
         text = "".join(part.get("text", "") for part in content.get("parts", [])).strip()
-        reason = candidate.get("finishReason", "UNKNOWN")
-        print(name, "Gemini finish reason:", reason, flush=True)
-        result = {"text": text, "finish_reason": reason}
+        result = {"text": text, "finish_reason": candidate.get("finishReason", "UNKNOWN")}
         return result if with_meta else text
     raise last or RuntimeError("no Gemini key available for " + str(name))
 
@@ -158,9 +153,7 @@ def complete_generation(prompt, max_tokens=300, temp=1.0, name=None, min_words=8
         text = result["text"].strip().strip('"').strip()
         reason = result["finish_reason"]
         words = len(text.split())
-        # STOP is the normal successful completion reason. Unknown or other
-        # finish reasons are not treated as complete user-facing messages.
-        incomplete = reason != "STOP" or words < min_words or looks_incomplete(text)
+        incomplete = reason == "MAX_TOKENS" or words < min_words or looks_incomplete(text)
         print(name, "Gemini generation", attempt + 1, "| finish:", reason, "| words:", words,
               "| incomplete:", incomplete, flush=True)
         if not incomplete:
@@ -224,7 +217,12 @@ def save_state(name, st):
             common.write_file("state_" + name + ".json", st)
             return True
         except Exception as e:
-            print(name, "state save error:", e, flush=True)
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8", "replace")
+            except Exception:
+                pass
+            print(name, "state save error:", repr(e), "| GitHub response:", detail, flush=True)
             return False
 
 
@@ -257,7 +255,7 @@ async def wait_reply(conv):
         return ""
     parts = [first]
     while True:
-        quiet = 90 if CUE.search(parts[-1]) else 35
+        quiet = 90 if CUE.search(parts[-1]) else 20
         try:
             parts.append((await conv.get_response(timeout=quiet)).text)
         except asyncio.TimeoutError:
@@ -266,7 +264,7 @@ async def wait_reply(conv):
 
 
 async def trailing_bot(client, bot):
-    recent = await client.get_messages(bot, limit=30)
+    recent = await client.get_messages(bot, limit=10)
     out = []
     for m in recent:
         if m.out:
@@ -391,7 +389,7 @@ async def run_day(client, name, st, day):
         rec["msgs"].append(["bot", reply])
         await asyncio.to_thread(save_state, name, st)
         print("[%s %d/%d] me: %s" % (name, rec["sent"], cap, msg), flush=True)
-        print("        bot: %s" % reply, flush=True)
+        print("        bot: %s" % reply[:150], flush=True)
         hit = [p for p in NOTICE_PARTS if p in norm(reply)]
         if hit:
             rec["sent"] -= 1
@@ -542,7 +540,7 @@ async def main():
             await asyncio.sleep(20)
     ACCOUNTS.update(data["accounts"])
     print("host ready, server", SERVER, "| accounts:", ", ".join(sorted(ACCOUNTS)) or "none", flush=True)
-    print("gemini keys: pool", len(POOL), "| spares", len(SPARES), "| unique total", len(ALL_KEYS), flush=True)
+    print("gemini keys: pool", len(POOL), "| spare", "yes" if SPARE else "no", "| extra spares", len(EXTRA_SPARES), flush=True)
     asyncio.create_task(mem_log())
     await manager({})
 
