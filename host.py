@@ -33,9 +33,14 @@ ACCOUNTS = {}
 STATUS = {}
 STATE_LOCK = threading.Lock()
 PENDING_STATES = {}
+PRIORITY_STATES = set()
 STATE_WAKE = threading.Event()
 STATE_WORKER_STARTED = False
 STATE_FLUSH_INTERVAL = 5
+STATE_MIN_PATCH_INTERVAL = 15
+STATE_RELOAD_INTERVAL = max(30, int(os.environ.get("STATE_RELOAD_SECS", "120")))
+STATE_LAST_PATCH = 0.0
+STATE_LAST_RELOAD = {}
 KEYS_GUARD = threading.Lock()
 KEY_LOCKS = {}
 KEY_LAST = {}
@@ -223,23 +228,32 @@ def load_state(name):
 
 
 def _state_writer():
-    """Coalesce account snapshots and PATCH all pending state files in one Gist request."""
-    retry_at = 0.0
+    """Debounce routine snapshots, throttle Gist PATCHes, and retain failed batches."""
+    global STATE_LAST_PATCH
     while True:
-        STATE_WAKE.wait(STATE_FLUSH_INTERVAL)
+        STATE_WAKE.wait()
+        # Routine updates debounce; priority changes skip that delay.
+        with STATE_LOCK:
+            urgent = bool(PRIORITY_STATES)
+        if not urgent:
+            time.sleep(STATE_FLUSH_INTERVAL)
         STATE_WAKE.clear()
-        if time.time() < retry_at:
-            continue
         with STATE_LOCK:
             batch = PENDING_STATES.copy()
             PENDING_STATES.clear()
+            PRIORITY_STATES.difference_update(batch)
         if not batch:
             continue
+
+        # Keep routine writes below the configured request rate.
+        wait = STATE_MIN_PATCH_INTERVAL - (time.time() - STATE_LAST_PATCH)
+        if wait > 0:
+            time.sleep(wait)
         payload = {filename: {"content": json.dumps(state)}
                    for filename, state in batch.items()}
         try:
-            # One PATCH updates every queued account state file together.
             common._call("PATCH", {"files": payload})
+            STATE_LAST_PATCH = time.time()
             print("state batch saved:", ", ".join(sorted(batch)), flush=True)
         except Exception as e:
             detail = ""
@@ -256,28 +270,44 @@ def _state_writer():
                     delay = max(1, int(headers.get("X-RateLimit-Reset")) - int(time.time()) + 2)
             except (TypeError, ValueError):
                 pass
-            # Requeue without overwriting any newer snapshot that arrived meanwhile.
             with STATE_LOCK:
                 for filename, state in batch.items():
                     PENDING_STATES.setdefault(filename, state)
-            retry_at = time.time() + delay
             print("state batch save failed:", repr(e), "| response:", detail,
                   "| retry in", delay, "seconds", flush=True)
+            time.sleep(delay)
             STATE_WAKE.set()
 
 
-def save_state(name, st):
-    """Queue the newest snapshot; the worker batches many accounts into one PATCH."""
+def save_state(name, st, priority=False):
+    """Queue the newest snapshot. Priority changes wake the writer immediately."""
     global STATE_WORKER_STARTED
     filename = "state_" + name + ".json"
     snapshot = copy.deepcopy(st)
     with STATE_LOCK:
         PENDING_STATES[filename] = snapshot
+        if priority:
+            PRIORITY_STATES.add(filename)
         if not STATE_WORKER_STARTED:
             threading.Thread(target=_state_writer, name="gist-state-writer", daemon=True).start()
             STATE_WORKER_STARTED = True
     STATE_WAKE.set()
     return True
+
+
+def reload_state_if_changed(name, current):
+    """Adopt external Gist changes (for example acct.py wake) without clobbering queued writes."""
+    filename = "state_" + name + ".json"
+    with STATE_LOCK:
+        if filename in PENDING_STATES:
+            return current
+    remote = load_state(name)
+    if remote is None:
+        return current
+    if remote != current:
+        print(name, "state refreshed from Gist", flush=True)
+        return remote
+    return current
 
 
 def migrate():
@@ -385,7 +415,7 @@ async def run_day(client, name, st, day):
         if now() >= at(e.get("end", "13:30")):
             rec["done"] = True
             rec["why"] = "cutoff"
-            await asyncio.to_thread(save_state, name, st)
+            await asyncio.to_thread(save_state, name, st, True)
             print(name, "window closed, stopping for today", flush=True)
             return
         STATUS[name] = "%d/%d chatting" % (rec["sent"], cap)
@@ -432,7 +462,7 @@ async def run_day(client, name, st, day):
             elif probes >= 3:
                 rec["done"] = True
                 rec["why"] = "silent"
-                await asyncio.to_thread(save_state, name, st)
+                await asyncio.to_thread(save_state, name, st, True)
                 print(name, "still silent after 3 probes, stopping for today", flush=True)
                 return
             else:
@@ -449,7 +479,7 @@ async def run_day(client, name, st, day):
             rec["sent"] -= 1
             rec["done"] = True
             rec["why"] = "notice"
-            await asyncio.to_thread(save_state, name, st)
+            await asyncio.to_thread(save_state, name, st, True)
             print(name, "limit notice received (matched: " + hit[0] + "), the refused text is not counted | accepted today:", rec["sent"], "| stopping for today", flush=True)
             return
         gap = random.randint(int(gap_lo), int(gap_hi))
@@ -458,7 +488,7 @@ async def run_day(client, name, st, day):
         await asyncio.sleep(gap)
     rec["done"] = True
     rec["why"] = "cap"
-    await asyncio.to_thread(save_state, name, st)
+    await asyncio.to_thread(save_state, name, st, True)
     print(name, "reached the daily cap of", cap, flush=True)
 
 
@@ -482,8 +512,15 @@ async def run_account(name):
             st = await asyncio.to_thread(load_state, name)
             if st is None:
                 await asyncio.sleep(20)
+        if not isinstance(st, dict) or "days" not in st:
+            st = {"days": {}}
+            await asyncio.to_thread(save_state, name, st, True)
         print(name, "ready", flush=True)
+        last_state_reload = time.time()
         while active(name) and sig(name) == sig_now:
+            if time.time() - last_state_reload >= STATE_RELOAD_INTERVAL:
+                st = await asyncio.to_thread(reload_state_if_changed, name, st)
+                last_state_reload = time.time()
             e = ACCOUNTS[name]
             cap = int(e.get("cap", DEFAULT_CAP))
             day = day_str()
