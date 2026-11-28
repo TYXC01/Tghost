@@ -37,7 +37,8 @@ PRIORITY_STATES = set()
 STATE_WAKE = threading.Event()
 STATE_WORKER_STARTED = False
 STATE_FLUSH_INTERVAL = 5
-STATE_MIN_PATCH_INTERVAL = 15
+# GitHub allows about 100 Gist updates per hour, so keep routine writes at one a minute by default.
+STATE_MIN_PATCH_INTERVAL = max(15, int(os.environ.get("STATE_MIN_PATCH_SECS", "60")))
 STATE_RELOAD_INTERVAL = max(30, int(os.environ.get("STATE_RELOAD_SECS", "120")))
 STATE_LAST_PATCH = 0.0
 STATE_LAST_RELOAD = {}
