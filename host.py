@@ -197,20 +197,72 @@ def opening(persona, theme, name=None):
     return complete_generation(p, 150, name=name, min_words=8)
 
 
+# What kind of message to send next. Mixing these keeps the chat from turning into an interrogation.
+# name: (min words, max words, instruction)
+MOVES = {
+    "state": (5, 22, "Make a plain statement: your own take, a joke, or a small thing from your own day that connects to what they just said. Do NOT ask any question."),
+    "answer": (4, 24, "They just asked you something. Answer it directly and honestly in your own way first, then you may add a short remark. Do not ignore their question."),
+    "short": (3, 8, "Send a very short, casual reaction to what they said, like a quick laugh, a one line comeback, or a short agreement or disagreement. Do NOT ask any question."),
+    "own_day": (6, 22, "Mention a small thing happening in your own day that fits today's situation, in your own words. Do NOT ask any question."),
+    "question": (6, 18, "Ask ONE short, natural question about something they said or about their day. Keep it plain and specific, not a riddle and not a challenge."),
+}
+QUESTIONISH = re.compile(r"^\s*(so\s+)?(how|why|what|who|when|where|is|are|do|does|did|can|could|would)\b", re.I)
+QUESTION_OPENERS = ("how", "why", "what")
+
+
+def pick_move(history):
+    them = [t for w, t in history if w != "me"]
+    mine = [t for w, t in history if w == "me"]
+    if them and "?" in them[-1][-200:] and random.random() < 0.6:
+        return "answer"
+    weights = {"state": 40, "short": 20, "own_day": 20, "question": 20}
+    if mine and (mine[-1].strip().endswith("?") or QUESTIONISH.match(mine[-1])):
+        weights["question"] = 0  # never two question style messages in a row
+    names = list(weights)
+    return random.choices(names, [weights[n] for n in names])[0]
+
+
+def first_word(t):
+    w = t.strip().lower().split()
+    return w[0].strip("\"'.,!?") if w else ""
+
+
+def style_ok(text, move, max_words, prev=None):
+    t = text.strip()
+    # Plain how, why and what questions are fine, but not the same kind of opener twice in a row.
+    if prev and first_word(prev) in QUESTION_OPENERS and first_word(t) in QUESTION_OPENERS:
+        return False
+    if move in ("state", "short", "own_day") and "?" in t:
+        return False
+    return len(t.split()) <= max_words + 8
+
+
 def next_message(persona, theme, history, name=None):
     chat = "\n".join(("ME: " if w == "me" else "THEM: ") + t for w, t in history)
+    move = pick_move(history)
+    prev = next((t for w, t in reversed(history) if w == "me"), None)
+    lo, hi, how = MOVES[move]
     prompt = (persona + "\n\nRight now it is " + now_str() + " in Nigeria. Today's situation, which is fixed fact, so never change when it happened or what happened: " + theme +
               "\n\nEverything said so far today:\n" + chat +
-              "\n\nWrite my next message. Rules: stay fully consistent with every fact already stated in this chat and with the time of day. "
+              "\n\nWrite my next message. " + how +
+              "\nRules: stay fully consistent with every fact already stated in this chat and with the time of day. "
               "Never contradict yourself and never add new details that clash with what you already said. "
-              "Pick ONE specific detail from their last reply and push on it, doubt it, or ask about a weird case. "
-              "At least 8 words, one to three sentences, no emojis, no quotes around it. "
-              "Never repeat the situation or any sentence you already wrote earlier today, mention the situation only briefly if it comes up naturally, "
-              "and move the chat forward with new things. "
+              "Write like a real person texting a friend: casual, quick, natural, relaxed grammar, often lowercase, contractions, "
+              "no lecturing, no riddles, no clever comparisons, no explaining things to them. "
+              "Between %d and %d words, no emojis, no quotes around it. " % (lo, hi) +
+              "Do not turn it into a challenge or a riddle. Plain everyday questions are fine. "
+              "Respond to what they just said first, before anything else. "
+              "If they moved to a new topic, follow it, and do not bring an older topic back unless they do. "
+              "Drop anything they have already moved on from, and do not repeat a point, joke or phrase already used today. "
+              "Never repeat the situation or any sentence you already wrote earlier today, mention the situation only if it comes up naturally, "
+              "and move the chat forward with something new. "
               "Never ask how they work or search, and never argue over who said what earlier. Output only the message text.")
-    for _ in range(3):
-        m = complete_generation(prompt, 300, name=name, min_words=8)
-        if not any(b in m.lower() for b in BANNED):
+    for i in range(3):
+        m = complete_generation(prompt, 300, name=name, min_words=lo)
+        if any(b in m.lower() for b in BANNED):
+            continue
+        if style_ok(m, move, hi, prev) or i == 2:
+            print(name, "move:", move, flush=True)
             return m
     raise RuntimeError("Gemini repeatedly returned a banned generic reply; not sending it")
 
