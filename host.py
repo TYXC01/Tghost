@@ -546,6 +546,15 @@ async def run_day(client, name, st, day):
 
 
 # ---------- one account, all days ----------
+def tg_label(me):
+    """Public name of the logged in Telegram account: @username, else the display name."""
+    if not me:
+        return ""
+    if getattr(me, "username", None):
+        return "@" + me.username
+    return " ".join(x for x in (getattr(me, "first_name", None), getattr(me, "last_name", None)) if x)
+
+
 async def run_account(name):
     e = ACCOUNTS[name]
     sig_now = sig(name)
@@ -569,6 +578,14 @@ async def run_account(name):
             st = {"days": {}}
             await asyncio.to_thread(save_state, name, st, True)
         print(name, "ready", flush=True)
+        # Record which Telegram account this is, so acct.py list can show it without logging in a second time.
+        try:
+            label = tg_label(await client.get_me())
+            if label and st.get("tg") != label:
+                st["tg"] = label
+                await asyncio.to_thread(save_state, name, st)
+        except Exception as ex:
+            print(name, "could not read its Telegram name:", repr(ex), flush=True)
         last_state_reload = time.time()
         while active(name) and sig(name) == sig_now:
             if time.time() - last_state_reload >= STATE_RELOAD_INTERVAL:
